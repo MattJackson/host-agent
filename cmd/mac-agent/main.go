@@ -186,11 +186,9 @@ func chassisFromModel(model string) string {
 }
 
 var (
-	cpuRe      = regexp.MustCompile(`CPU usage: ([\d.]+)% user, ([\d.]+)% sys, ([\d.]+)% idle`)
-	pageSizeRe = regexp.MustCompile(`page size of (\d+) bytes`)
-	pagesRe    = regexp.MustCompile(`^(Pages [a-z -]+|File-backed pages):\s+(\d+)\.`)
-	bootRe     = regexp.MustCompile(`sec = (\d+)`)
-	loadRe     = regexp.MustCompile(`\{\s*([\d.]+)\s+([\d.]+)\s+([\d.]+)`)
+	cpuRe  = regexp.MustCompile(`CPU usage: ([\d.]+)% user, ([\d.]+)% sys, ([\d.]+)% idle`)
+	bootRe = regexp.MustCompile(`sec = (\d+)`)
+	loadRe = regexp.MustCompile(`\{\s*([\d.]+)\s+([\d.]+)\s+([\d.]+)`)
 )
 
 func newCollector(host string) *collector {
@@ -280,12 +278,10 @@ func (c *collector) collect(now time.Time) []series {
 	}
 
 	// Memory.
-	if total, avail, cached, err := memory(); err == nil {
-		out = append(out,
-			series{base("node_memory_MemTotal_bytes", nil), total},
-			series{base("node_memory_MemAvailable_bytes", nil), avail},
-			series{base("node_memory_Cached_bytes", nil), cached},
-		)
+	if metrics, err := memory(); err == nil {
+		for name, value := range metrics {
+			out = append(out, series{base(name, nil), value})
+		}
 	}
 
 	// Root filesystem.
@@ -441,37 +437,29 @@ func cpuPercent() (user, sys, idle float64, err error) {
 	return user, sys, idle, nil
 }
 
-// memory returns total, available and file-backed (cached) bytes. Available
+// memory returns total, available, file-backed bytes and host VM counters. Available
 // is free + inactive + speculative pages, the same notion Activity Monitor
 // and node_exporter's MemAvailable approximate.
-func memory() (total, avail, cached float64, err error) {
+func memory() (map[string]float64, error) {
 	ms, err := run1("sysctl", "-n", "hw.memsize")
 	if err != nil {
-		return 0, 0, 0, err
+		return nil, err
 	}
-	total, _ = strconv.ParseFloat(strings.TrimSpace(ms), 64)
+	total, err := strconv.ParseFloat(strings.TrimSpace(ms), 64)
+	if err != nil || total <= 0 || math.IsNaN(total) || math.IsInf(total, 0) {
+		return nil, fmt.Errorf("invalid hw.memsize")
+	}
 
 	vm, err := run1("vm_stat")
 	if err != nil {
-		return 0, 0, 0, err
+		return nil, err
 	}
-	pageSize := 16384.0
-	if m := pageSizeRe.FindStringSubmatch(vm); m != nil {
-		pageSize, _ = strconv.ParseFloat(m[1], 64)
+	metrics, err := vmStatMetrics(vm)
+	if err != nil {
+		return nil, err
 	}
-	pages := map[string]float64{}
-	for _, line := range strings.Split(vm, "\n") {
-		if m := pagesRe.FindStringSubmatch(strings.TrimSpace(line)); m != nil {
-			v, _ := strconv.ParseFloat(m[2], 64)
-			pages[m[1]] = v
-		}
-	}
-	avail = (pages["Pages free"] + pages["Pages inactive"] + pages["Pages speculative"]) * pageSize
-	cached = pages["File-backed pages"] * pageSize
-	if math.IsNaN(avail) {
-		return 0, 0, 0, fmt.Errorf("bad vm_stat")
-	}
-	return total, avail, cached, nil
+	metrics["node_memory_MemTotal_bytes"] = total
+	return metrics, nil
 }
 
 func run1(name string, args ...string) (string, error) {

@@ -424,6 +424,7 @@ func main() {
 	// the learner's own settle gate).
 	learnInterval := time.Duration(adaptiveCycleMin) * time.Minute
 	lastLearn := time.Now()
+	var lastTrip [4]time.Time
 
 	// First cycle runs immediately (don't wait for the first tick).
 	// Pick up any pending live-target updates before the cycle reads cfg.
@@ -472,7 +473,7 @@ func main() {
 			// so updating cfg.*Comfort here is race-free w.r.t. runCycle.
 			if time.Since(lastLearn) >= learnInterval {
 				lastLearn = time.Now()
-				if runLearnTick(cfg, obs, logger) {
+				if runLearnTick(cfg, obs, c.TakeTrips(), &lastTrip, time.Now(), logger) {
 					baselineDirty = true
 				}
 			}
