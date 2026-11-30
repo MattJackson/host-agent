@@ -345,7 +345,7 @@ func TestCycle_PostEmergency_RampsDownUnderSlew(t *testing.T) {
 	cfg := defaultCfg(t)
 	readings := []sensors.Reading{
 		{CPUMax: 68}, // 1: smooth seeds 68 → curve 20+8*4 = 52; rise from 20 is immediate
-		{CPUMax: 85}, // 2: RAW 85 >= 80 → emergency 100 (smooth 68+0.2212*17 = 71.76)
+		{CPUMax: 85}, // 2: RAW 85 >= 80+3 → instant emergency 100 (heating: smooth 68+0.6321*17 = 78.75)
 	}
 	for i := 0; i < 14; i++ {
 		readings = append(readings, sensors.Reading{CPUMax: 72})
@@ -364,9 +364,10 @@ func TestCycle_PostEmergency_RampsDownUnderSlew(t *testing.T) {
 	if s := stepCycle(c, clk, 15*time.Second); s.CurrentSpeed != 100 || s.InEmergency != 1 {
 		t.Fatalf("cycle 2: got %d emerg=%d, want 100/1 (emergency bypasses slew)", s.CurrentSpeed, s.InEmergency)
 	}
-	// Cycles 3..: smooth 71.76→71.81→… (curve ≈ 67→68). Setpoint 97, 94, …, 70
-	// (10 steps of 3), then 67 < demand 68 → lands on demand 68 and holds.
-	want := []int{97, 94, 91, 88, 85, 82, 79, 76, 73, 70, 68, 68, 68, 68}
+	// Cycles 3..: cooling toward 72 at alpha 0.2212: smooth 77.25, 76.09, 75.19, …
+	// → curve 89, 84, 81, 78, 76, 74, 73, 72, 71, 70, 70, 69, 69, 69. Setpoint
+	// steps down 3/cycle from 100 until it meets the curve at 70, then follows it.
+	want := []int{97, 94, 91, 88, 85, 82, 79, 76, 73, 70, 70, 69, 69, 69}
 	for i, w := range want {
 		s := stepCycle(c, clk, 15*time.Second)
 		if s.CurrentSpeed != w {
@@ -378,24 +379,48 @@ func TestCycle_PostEmergency_RampsDownUnderSlew(t *testing.T) {
 	}
 }
 
-// TestCycle_EmergencyUsesRawNotSmoothed: a jump from 70 to 80 trips emergency
-// on the raw max even though the smoothed value is only 72.2.
-func TestCycle_EmergencyUsesRawNotSmoothed(t *testing.T) {
+// TestCycle_EmergencyDebounce: one raw sample at emergency does not trip (the
+// curve handles it); a second consecutive one does. Emergency still uses the
+// RAW max, not the smoothed value.
+func TestCycle_EmergencyDebounce(t *testing.T) {
 	cfg := defaultCfg(t)
 	c := newTestController(t, cfg, &stubReader{
-		readings: []sensors.Reading{{CPUMax: 70}, {CPUMax: 80}},
-		oks:      []bool{true, true},
+		readings: []sensors.Reading{{CPUMax: 70}, {CPUMax: 80}, {CPUMax: 80}},
+		oks:      []bool{true, true, true},
 	})
 	clk := manualClock(c)
 	c.CurrentSpeed = cfg.MinFan
 	_ = stepCycle(c, clk, 15*time.Second)
 	s := stepCycle(c, clk, 15*time.Second)
-	// smooth = 70 + 0.2212*10 = 72.21 — far below 80, yet raw 80 must trip.
-	if s.InEmergency != 1 || s.CurrentSpeed != 100 {
-		t.Fatalf("raw 80 must trip emergency: emerg=%d speed=%d", s.InEmergency, s.CurrentSpeed)
+	if s.InEmergency != 0 {
+		t.Fatalf("one sample at 80 must not trip: emerg=%d speed=%d", s.InEmergency, s.CurrentSpeed)
 	}
-	if math.Abs(s.CPUSmooth-72.212) > 0.01 {
-		t.Errorf("smoothed cpu = %.3f, want 72.212", s.CPUSmooth)
+	// heating: smooth = 70 + 0.6321*10 = 76.321
+	if math.Abs(s.CPUSmooth-76.321) > 0.01 {
+		t.Errorf("smoothed cpu = %.3f, want 76.321", s.CPUSmooth)
+	}
+	s = stepCycle(c, clk, 15*time.Second)
+	if s.InEmergency != 1 || s.CurrentSpeed != 100 {
+		t.Fatalf("second consecutive sample at 80 must trip: emerg=%d speed=%d", s.InEmergency, s.CurrentSpeed)
+	}
+}
+
+// TestCycle_EmergencyHardMarginInstant: isolated spikes below
+// emergency+EmergencyHardMarginC never trip; one at/above it trips at once.
+func TestCycle_EmergencyHardMarginInstant(t *testing.T) {
+	cfg := defaultCfg(t)
+	c := newTestController(t, cfg, &stubReader{
+		readings: []sensors.Reading{{CPUMax: 70}, {CPUMax: 81}, {CPUMax: 70}, {CPUMax: 81}, {CPUMax: 70}, {CPUMax: 83}},
+		oks:      []bool{true, true, true, true, true, true},
+	})
+	clk := manualClock(c)
+	for i := 0; i < 5; i++ {
+		if s := stepCycle(c, clk, 15*time.Second); s.InEmergency != 0 {
+			t.Fatalf("cycle %d: isolated spikes below 83 must not trip", i+1)
+		}
+	}
+	if s := stepCycle(c, clk, 15*time.Second); s.InEmergency != 1 || s.CurrentSpeed != 100 {
+		t.Fatalf("83 (= 80+3) must trip on the first sample: emerg=%d speed=%d", s.InEmergency, s.CurrentSpeed)
 	}
 }
 
@@ -409,12 +434,13 @@ func TestCycle_SmoothedCurveInput(t *testing.T) {
 		wantCurve  int
 	}{
 		// comfort 60 / emergency 80 / fan 20..100 → 4%/°C. Seed 70, spike 76.
-		// 3s:  alpha 1-e^-0.05 = 0.04877 → 70.293 → 20+10.293*4 = 61.17 → 61
-		{"3s", 3 * time.Second, 70.293, 61},
-		// 15s: alpha 0.22120 → 71.327 → 20+11.327*4 = 65.31 → 65
-		{"15s", 15 * time.Second, 71.327, 65},
-		// 27s: alpha 0.36237 → 72.174 → 20+12.174*4 = 68.70 → 69
-		{"27s", 27 * time.Second, 72.174, 69},
+		// Heating uses the 15s attack time constant.
+		// 3s:  alpha 1-e^-0.2 = 0.18127 → 71.088 → 20+11.088*4 = 64.35 → 64
+		{"3s", 3 * time.Second, 71.088, 64},
+		// 15s: alpha 0.63212 → 73.793 → 20+13.793*4 = 75.17 → 75
+		{"15s", 15 * time.Second, 73.793, 75},
+		// 27s: alpha 0.83470 → 75.008 → 20+15.008*4 = 80.03 → 80
+		{"27s", 27 * time.Second, 75.008, 80},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -443,9 +469,10 @@ func TestCycle_SmoothedCurveInput(t *testing.T) {
 // minus the 10°C CPU span), MIN_FAN 10 → 9%/°C.
 //
 // Before: raw curve(75) = 55, curve(77) = 73 → 18% swing every cycle.
-// Now: the alternating ±1°C input settles to a smoothed oscillation of
-// ±a/(2-a) = ±0.124°C around 76 (a = 0.2212): 75.876 → 10+5.876*9 = 62.9 → 63,
-// 76.124 → 65.1 → 65. A 2% swing (the fall 65→63 is within the 3%/cycle slew).
+// Now (v0.9.0 asymmetric filter: heating a=0.6321, cooling b=0.2212): the
+// alternating input settles to 76.77 after a 77 and 76.38 after a 75 — biased
+// toward the peak on purpose. Curve 71 / 67.4→67; the fall 71→67 exceeds the
+// 3%/cycle slew, so the setpoint alternates 71↔68: a 3% swing, not 18%.
 func TestCycle_NoisyIdleDoesNotPulse(t *testing.T) {
 	cfg := defaultCfg(t)
 	cfg.MinFan = 10
@@ -469,8 +496,8 @@ func TestCycle_NoisyIdleDoesNotPulse(t *testing.T) {
 		}
 		lo, hi = min(lo, s.CurrentSpeed), max(hi, s.CurrentSpeed)
 	}
-	if lo != 63 || hi != 65 {
-		t.Errorf("settled setpoint range [%d,%d], want [63,65] (raw curve would swing 55↔73)", lo, hi)
+	if lo != 68 || hi != 71 {
+		t.Errorf("settled setpoint range [%d,%d], want [68,71] (raw curve would swing 55↔73)", lo, hi)
 	}
 }
 

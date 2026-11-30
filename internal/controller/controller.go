@@ -60,6 +60,16 @@ const CurveAttackTauSec = 15.0
 // that steps up promptly and eases down, instead of pulsing the fans.
 const SlewDownPctPerSec = 0.2
 
+// EmergencyConfirmCycles is how many consecutive cycles a class must read
+// at/over its emergency threshold before fans go to 100% (≈30s at INTERVAL 15).
+// EmergencyHardMarginC: at or above emergency + this, trip on the first sample.
+// Thresholds sit 5-15°C under silicon limits (Xeon E5 v3/v4 TJ 85-95°C), so
+// one extra cycle at 80-82°C is safe; a reading 3°C+ over is not waited on.
+const (
+	EmergencyConfirmCycles = 2
+	EmergencyHardMarginC   = 3
+)
+
 // Controller holds all the persistent state and per-cycle dependencies.
 type Controller struct {
 	Cfg    *config.Config
@@ -128,6 +138,10 @@ type Controller struct {
 	// ssd) since the learner last drained it (TakeTrips). The learner treats a
 	// trip as proof the curve ramps too late — v0.9.0 safety feedback.
 	Trips [4]int
+
+	// overCycles counts consecutive cycles with any class at/over emergency
+	// (debounce, see EmergencyConfirmCycles).
+	overCycles int
 
 	// lastReadAt is when the previous successful read happened; the gap to the
 	// current one is the dt for the smoothing and the down-slew limit (cycles
@@ -297,11 +311,19 @@ func (c *Controller) Cycle(ctx context.Context) metrics.Snapshot {
 	// Emergency check: any class >= its emergency threshold. Deliberately on
 	// the RAW per-class max, never the smoothed value — the smoothing would
 	// delay a genuine trip by up to a time constant.
-	if reading.CPUMax >= cfg.CPUEmergency ||
-		reading.PassiveGPUMax >= cfg.GPUEmergency ||
-		reading.ActiveGPUMax >= cfg.ActiveGPUEmergency ||
-		(reading.HDDMax > 0 && reading.HDDMax >= cfg.HDDEmergency) ||
-		(reading.SSDMax > 0 && reading.SSDMax >= cfg.SSDEmergency) {
+	over, hard := emergencyLevel(reading, cfg)
+	if over {
+		c.overCycles++
+	} else {
+		c.overCycles = 0
+	}
+	// v0.9.0 debounce: a single over-threshold sample no longer trips. The CPU
+	// input is the hottest single core and spikes for one 15s sample under
+	// bursty load (docker-1: raw 54↔81 minute to minute, smoothed ~62); each
+	// spike used to slam fans to 100% and the down-slew turned it into a
+	// sawtooth. Trip on EmergencyConfirmCycles consecutive samples, instantly
+	// at EmergencyHardMarginC over, and stay in emergency while any class is over.
+	if hard || (over && (c.InEmergency || c.overCycles >= EmergencyConfirmCycles)) {
 		if c.CurrentSpeed != 100 {
 			c.setFan(ctx, 100)
 			c.CurrentSpeed = 100
@@ -321,6 +343,13 @@ func (c *Controller) Cycle(ctx context.Context) metrics.Snapshot {
 		snap := c.snapshotEmergency(reading, "emergency")
 		_ = metrics.WriteAtomic(c.MetricsPath, snap)
 		return snap
+	}
+
+	if over {
+		c.Log.Printf("over emergency threshold (cpu:%d/%d p_gpu:%d/%d a_gpu:%d/%d hdd:%d/%d ssd:%d/%d) — confirming next cycle",
+			reading.CPUMax, cfg.CPUEmergency, reading.PassiveGPUMax, cfg.GPUEmergency,
+			reading.ActiveGPUMax, cfg.ActiveGPUEmergency, reading.HDDMax, cfg.HDDEmergency,
+			reading.SSDMax, cfg.SSDEmergency)
 	}
 
 	// Exiting emergency: clear the flag and let the curve below recompute the
@@ -595,4 +624,27 @@ func (c *Controller) TakeTrips() [4]int {
 	t := c.Trips
 	c.Trips = [4]int{}
 	return t
+}
+
+// emergencyLevel reports whether any class is at/over its emergency threshold
+// (over) and whether any is at/over threshold + EmergencyHardMarginC (hard).
+// Uses the RAW per-class max, never the smoothed value.
+func emergencyLevel(r sensors.Reading, cfg *config.Config) (over, hard bool) {
+	check := func(temp, emerg int) {
+		if temp <= 0 || emerg <= 0 {
+			return
+		}
+		if temp >= emerg {
+			over = true
+		}
+		if temp >= emerg+EmergencyHardMarginC {
+			hard = true
+		}
+	}
+	check(r.CPUMax, cfg.CPUEmergency)
+	check(r.PassiveGPUMax, cfg.GPUEmergency)
+	check(r.ActiveGPUMax, cfg.ActiveGPUEmergency)
+	check(r.HDDMax, cfg.HDDEmergency)
+	check(r.SSDMax, cfg.SSDEmergency)
+	return over, hard
 }

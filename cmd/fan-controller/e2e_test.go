@@ -68,11 +68,12 @@ func TestEndToEnd_ThreeCyclesMatchesGolden(t *testing.T) {
 	// Three cycles of escalating CPU temp — 55°C, 65°C, 72°C — through the
 	// default profile (CPU comfort 60, emergency 80, fan 20..100 → 4%/°C). The
 	// curve reads the EWMA-smoothed temp; the test clock is frozen, so every
-	// cycle uses the nominal dt = INTERVAL 15s → alpha = 1-e^-0.25 = 0.2212.
+	// cycle uses the nominal dt = INTERVAL 15s; heating uses the 15s attack time
+	// constant → alpha = 1-e^-1 = 0.6321.
 	//  55: smooth seeds 55.000 → at/below comfort → 20.
-	//  65: smooth 55 + 0.2212*10     = 57.212 → 20.
-	//  72: smooth 57.212 + 0.2212*14.788 = 60.483 → 20 + 0.483*4 = 21.9 → 22.
-	// Setpoint 22 (source cpu); rises are never slew-limited.
+	//  65: smooth 55 + 0.6321*10       = 61.321 → 20 + 1.321*4 = 25.3 → 25.
+	//  72: smooth 61.321 + 0.6321*10.679 = 68.072 → 20 + 8.072*4 = 52.3 → 52.
+	// Setpoint 52 (source cpu); rises are never slew-limited.
 	reader := &stubReader{
 		readings: []sensors.Reading{
 			{CPUMax: 55, Details: "P0.t1:55 "},

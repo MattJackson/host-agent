@@ -187,7 +187,7 @@ func Render(s Snapshot) []byte {
 	fmt.Fprintf(&b, "# TYPE fan_controller_fan_demand_percent gauge\n")
 	fmt.Fprintf(&b, "fan_controller_fan_demand_percent %d\n", s.FanDemand)
 	fmt.Fprintf(&b, "\n")
-	fmt.Fprintf(&b, "# HELP fan_controller_class_smoothed_temp_celsius EWMA-smoothed (60s time constant) class temperature fed to the fan curve. Emergency detection uses the raw max.\n")
+	fmt.Fprintf(&b, "# HELP fan_controller_class_smoothed_temp_celsius EWMA-smoothed (15s heating, 60s cooling time constants) class temperature fed to the fan curve. Emergency detection uses the raw max (debounced: 2 consecutive cycles, or instant at 3°C over).\n")
 	fmt.Fprintf(&b, "# TYPE fan_controller_class_smoothed_temp_celsius gauge\n")
 	fmt.Fprintf(&b, "fan_controller_class_smoothed_temp_celsius{class=\"cpu\"} %.2f\n", s.CPUSmooth)
 	fmt.Fprintf(&b, "fan_controller_class_smoothed_temp_celsius{class=\"passive_gpu\"} %.2f\n", s.PGSmooth)

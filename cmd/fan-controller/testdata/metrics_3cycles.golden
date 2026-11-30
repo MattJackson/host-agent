@@ -4,11 +4,11 @@ fan_controller_control_enabled 1
 
 # HELP fan_controller_fan_setpoint_percent Calculated chassis fan setpoint; sent to the BMC only when control_enabled is 1.
 # TYPE fan_controller_fan_setpoint_percent gauge
-fan_controller_fan_setpoint_percent 22
+fan_controller_fan_setpoint_percent 52
 
 # HELP fan_controller_base_speed_percent EWMA-smoothed baseline fan speed (24-48h adaptation).
 # TYPE fan_controller_base_speed_percent gauge
-fan_controller_base_speed_percent 20.0020
+fan_controller_base_speed_percent 20.0370
 
 # HELP fan_controller_samples_total Number of successful (non-emergency, temps-readable) PID cycles since first run (persisted across restarts; resets to 0 only if state is lost). Does not advance during sustained emergencies or sensor-read failures.
 # TYPE fan_controller_samples_total counter
@@ -47,7 +47,7 @@ fan_controller_class_emergency_celsius{class="ssd"} 65
 
 # HELP fan_controller_class_candidate_percent Per-class PID candidate fan speed. max() across all classes drives fans.
 # TYPE fan_controller_class_candidate_percent gauge
-fan_controller_class_candidate_percent{class="cpu"} 22
+fan_controller_class_candidate_percent{class="cpu"} 52
 fan_controller_class_candidate_percent{class="passive_gpu"} 0
 fan_controller_class_candidate_percent{class="hdd"} 0
 fan_controller_class_candidate_percent{class="ssd"} 0
@@ -78,11 +78,11 @@ fan_controller_binding_source_info{source="cpu"} 1
 
 # HELP fan_controller_fan_demand_percent Max-wins fan demand before the down-slew limit. Equals the setpoint except while a falling setpoint is slew-limited (then below it).
 # TYPE fan_controller_fan_demand_percent gauge
-fan_controller_fan_demand_percent 22
+fan_controller_fan_demand_percent 52
 
-# HELP fan_controller_class_smoothed_temp_celsius EWMA-smoothed (60s time constant) class temperature fed to the fan curve. Emergency detection uses the raw max.
+# HELP fan_controller_class_smoothed_temp_celsius EWMA-smoothed (15s heating, 60s cooling time constants) class temperature fed to the fan curve. Emergency detection uses the raw max (debounced: 2 consecutive cycles, or instant at 3°C over).
 # TYPE fan_controller_class_smoothed_temp_celsius gauge
-fan_controller_class_smoothed_temp_celsius{class="cpu"} 60.48
+fan_controller_class_smoothed_temp_celsius{class="cpu"} 68.07
 fan_controller_class_smoothed_temp_celsius{class="passive_gpu"} 0.00
 fan_controller_class_smoothed_temp_celsius{class="hdd"} 0.00
 fan_controller_class_smoothed_temp_celsius{class="ssd"} 0.00
