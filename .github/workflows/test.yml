@@ -49,7 +49,9 @@ jobs:
           load: true
           tags: host-agent:ci
           cache-from: type=gha
-          cache-to: type=gha,mode=max
+          # PR tokens cannot write the Actions cache ("token has no writable
+          # scopes"); only pushes to main populate it, PRs read it.
+          cache-to: ${{ github.event_name == 'push' && 'type=gha,mode=max' || '' }}
 
       - name: Verify runtime state is tmpfs
         run: |
