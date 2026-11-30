@@ -33,6 +33,14 @@ back to the floor and the cycle repeated. Three changes:
 Learned state keeps epoch 4: drifted comforts are corrected by the new safety
 branches instead of being discarded, so other classes keep their learning.
 
+### Added — mac-agent VM counters, release binaries
+
+mac-agent exports macOS VM counters from `vm_stat` (wired, compressor
+occupancy and logical size, compressions, pageins/outs, swapins/outs) as
+`host_agent_macos_memory_*`. Missing counters are omitted rather than
+reported as zero. Darwin binaries are now built on `main` and attached to each
+`vX.Y.Z` GitHub release (previously only the retired `mac-agent` branch built).
+
 ## [0.8.0] — 2026-10-09
 
 ### Added — BMC LAN watchdog (recover a BMC that lost its DHCP lease)
