@@ -65,20 +65,34 @@ type Params struct {
 	// that ran docker-1's CPU comfort to 79 (fans pinned at 10% while the CPU
 	// climbed to 77). Below this floor the reclaim branch holds instead.
 	MinFanFloor float64
+
+	// v0.9.0 safety constraint (see Seek). SafetyHeadroomC: window p90 within
+	// this many °C of emergency adds fan. ReclaimHeadroomC: p90 must be at least
+	// this far below emergency before fan may be reclaimed. TripStepC: ramp-start
+	// drop per tick that saw an emergency trip. SafetyFloor: lowest ramp-start
+	// the safety branches may push to (caller sets it per class).
+	SafetyHeadroomC  float64
+	ReclaimHeadroomC float64
+	TripStepC        int
+	SafetyFloor      int
 }
 
 // DefaultParams returns conservative defaults for a slow disk/CPU plant.
 // minFanFloor is the curve's MIN_FAN % (see Params.MinFanFloor).
 func DefaultParams(minRampStart, maxRampStart int, minFanFloor float64) Params {
 	return Params{
-		ToleranceHotC:  2.0, // tolerate up to +2°C over target before adding fan (no chase)
-		ToleranceCoolC: 1.0, // reclaim fan once ≥1°C below target (don't stay over-fanned)
-		MaxStepC:       1,
-		SettleStdDev:   1.5,
-		SatFanP90:      99,
-		MinRampStart:   minRampStart,
-		MaxRampStart:   maxRampStart,
-		MinFanFloor:    minFanFloor,
+		ToleranceHotC:    2.0, // tolerate up to +2°C over target before adding fan (no chase)
+		ToleranceCoolC:   1.0, // reclaim fan once ≥1°C below target (don't stay over-fanned)
+		MaxStepC:         1,
+		SettleStdDev:     1.5,
+		SatFanP90:        99,
+		MinRampStart:     minRampStart,
+		MaxRampStart:     maxRampStart,
+		MinFanFloor:      minFanFloor,
+		SafetyHeadroomC:  3,
+		ReclaimHeadroomC: 6,
+		TripStepC:        2,
+		SafetyFloor:      minRampStart,
 	}
 }
 
@@ -175,4 +189,95 @@ func clampInt(v, lo, hi int) int {
 		return hi
 	}
 	return v
+}
+
+// Safety-feedback reasons (v0.9.0). These bypass the settle gate: they key off
+// how close the class came to its EMERGENCY, not off the steady-state error.
+const (
+	ReasonEmergencyTrip Reason = "emergency_trip" // tripped emergency since last tick — lowered ramp-start
+	ReasonLowHeadroom   Reason = "low_headroom"   // window p90 too close to emergency — lowered ramp-start
+	ReasonNoHeadroom    Reason = "no_headroom"    // too cool by p50, but peaks/recent trips forbid reclaiming fan
+)
+
+// Observation is everything the learner sees about one class for one slow tick.
+type Observation struct {
+	SteadyTempC  float64 // window p50
+	TempStdDev   float64 // window stddev (settle gate for target-seeking only)
+	TempP90      float64 // window p90 — the peak the safety checks key off
+	FanDemandP90 float64 // window p90 of THIS class's own curve demand
+	EmergencyC   int     // class emergency threshold
+	// TripsSinceLastTick counts this class's emergency entries since the
+	// previous tick. RecentTrip is true while the class is inside its post-trip
+	// reclaim cooldown (a trip within Params.ReclaimCooldown).
+	TripsSinceLastTick int
+	RecentTrip         bool
+}
+
+// Seek is the v0.9.0 learner: TargetSeek wrapped in a safety constraint.
+//
+// Why: TargetSeek optimises the window MEDIAN toward TARGET and only acts on a
+// settled window. A bursty plant (CI build boxes) has a quiet median and short
+// hot peaks, so it learned "this class runs cool" during quiet spells, raised the
+// ramp-start to its cap, and then — because bursty windows never settle — could
+// never correct back down. The curve then sat at MIN_FAN until the raw max hit
+// EMERGENCY, giving a 100%→floor sawtooth every few minutes (docker-1, Nov 2026:
+// CPU comfort 70 with the CPU tripping 80°C every 8-12 min).
+//
+// The fix makes headroom to EMERGENCY a hard constraint the learner can always
+// act on, and lets the quiet-optimising reclaim branch run only when peaks are
+// well clear of it:
+//  1. any emergency trip since the last tick → lower ramp-start by TripStepC;
+//  2. else window p90 at/above the safety line → lower by MaxStepC;
+//  3. else TargetSeek, except a reclaim (raise) is vetoed while p90 is above the
+//     reclaim line or the class tripped within the cooldown.
+//
+// Lowering is floored at SafetyFloor (not MinRampStart) so a box whose load trips
+// it regardless of fan cannot walk its curve down to room temperature.
+func Seek(o Observation, currentRampStart, targetC int, p Params) Decision {
+	hold := func(r Reason) Decision { return Decision{NewRampStart: currentRampStart, Reason: r} }
+	lower := func(step int, r Reason) Decision {
+		floor := p.SafetyFloor
+		if floor < p.MinRampStart {
+			floor = p.MinRampStart
+		}
+		nr := currentRampStart - step
+		if nr < floor {
+			nr = floor
+		}
+		if nr > p.MaxRampStart {
+			nr = p.MaxRampStart
+		}
+		if nr >= currentRampStart {
+			return hold(ReasonClamped)
+		}
+		return Decision{NewRampStart: nr, Acted: true, Reason: r}
+	}
+
+	if o.TripsSinceLastTick > 0 {
+		return lower(p.TripStepC, ReasonEmergencyTrip)
+	}
+	if o.EmergencyC > 0 && o.TempP90 >= SafetyLine(o.EmergencyC, targetC, p) && o.FanDemandP90 < p.SatFanP90 {
+		return lower(p.MaxStepC, ReasonLowHeadroom)
+	}
+	d := TargetSeek(o.SteadyTempC, o.TempStdDev, o.FanDemandP90, currentRampStart, targetC, p)
+	if d.Acted && d.Reason == ReasonTooCool &&
+		(o.RecentTrip || (o.EmergencyC > 0 && o.TempP90 > ReclaimLine(o.EmergencyC, targetC, p))) {
+		return hold(ReasonNoHeadroom)
+	}
+	return d
+}
+
+// SafetyLine is the window-p90 temperature at/above which the learner adds fan
+// regardless of the median: SafetyHeadroomC below emergency, but never below
+// target+ToleranceHotC (a class whose operator target sits near emergency — the
+// hot-tolerant passive GPU — is allowed to run at its target).
+func SafetyLine(emergency, target int, p Params) float64 {
+	return max(float64(emergency)-p.SafetyHeadroomC, float64(target)+p.ToleranceHotC)
+}
+
+// ReclaimLine is the window-p90 temperature above which the learner refuses to
+// raise the ramp-start: ReclaimHeadroomC below emergency, but never below
+// target. Always below SafetyLine, so the two branches cannot fight.
+func ReclaimLine(emergency, target int, p Params) float64 {
+	return min(max(float64(emergency)-p.ReclaimHeadroomC, float64(target)), SafetyLine(emergency, target, p)-1)
 }

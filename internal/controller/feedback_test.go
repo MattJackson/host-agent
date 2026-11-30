@@ -72,3 +72,25 @@ func TestCycle_EmergencyRecordsPeakForLearner(t *testing.T) {
 		t.Errorf("hdd last temp/demand = %d/%d, want 36/%d", c.LastHDDTemp, c.LastHDDDemand, hddDemand)
 	}
 }
+
+// Trips count emergency ENTRIES per class, not cycles held in emergency, and
+// TakeTrips drains them.
+func TestCycle_TripsCountEntries(t *testing.T) {
+	cfg := defaultCfg(t)
+	reader := &stubReader{
+		readings: []sensors.Reading{{CPUMax: 85}, {CPUMax: 86}, {CPUMax: 60}, {CPUMax: 82, SSDMax: 70}},
+		oks:      []bool{true, true, true, true},
+	}
+	c := newTestController(t, cfg, reader)
+	clock := time.Date(2026, 11, 30, 6, 0, 0, 0, time.UTC)
+	c.Now = func() time.Time { return clock }
+	for i := 0; i < 4; i++ {
+		stepCycle(c, &clock, 15*time.Second)
+	}
+	if got := c.TakeTrips(); got != [4]int{2, 0, 0, 1} {
+		t.Fatalf("trips = %v, want [2 0 0 1]", got)
+	}
+	if got := c.TakeTrips(); got != [4]int{} {
+		t.Fatalf("TakeTrips must reset, got %v", got)
+	}
+}

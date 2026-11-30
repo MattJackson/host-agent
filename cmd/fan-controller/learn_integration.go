@@ -23,6 +23,11 @@ const learnedStatePath = stateDir + "/learned.json"
 // the curve's ramp is never narrower than the class's minimum span.
 const learnComfortFloor = 20
 
+// learnReclaimCooldown: after a class trips emergency, the learner will not raise
+// its ramp-start (reclaim fan) for this long, so a quiet spell right after a hot
+// burst cannot undo the correction the trip just forced (v0.9.0).
+const learnReclaimCooldown = 24 * time.Hour
+
 // learnEpoch is the learning-state schema/semantics version. BUMP IT whenever the
 // learner's objective or curve placement changes in a way that makes previously
 // persisted comfort values unsafe or meaningless to resume — on a mismatch
@@ -165,7 +170,11 @@ func saveBaseline(path string, cfg *config.Config, scanned bool) error {
 // Runs in the SAME goroutine as the control cycle (called from the main loop on
 // a slow cadence), so writing cfg.*Comfort here races nothing — the controller
 // reads cfg in the same goroutine's next runCycle.
-func runLearnTick(cfg *config.Config, obs *adaptive.Observer, logger controller.Logger) bool {
+// trips is the per-class emergency-entry count since the previous tick
+// (Controller.TakeTrips); lastTrip carries each class's most recent trip time
+// across ticks for the reclaim cooldown (in-memory: a restart forgets it, but the
+// window p90 reclaim veto still applies).
+func runLearnTick(cfg *config.Config, obs *adaptive.Observer, trips [4]int, lastTrip *[4]time.Time, now time.Time, logger controller.Logger) bool {
 	type cls struct {
 		name    string
 		class   envelope.Class
@@ -180,7 +189,10 @@ func runLearnTick(cfg *config.Config, obs *adaptive.Observer, logger controller.
 		{"ssd", envelope.SSD, &cfg.SSDComfort, cfg.SSDTarget, cfg.SSDEmergency},
 	}
 	changed := false
-	for _, cl := range classes {
+	for i, cl := range classes {
+		if trips[i] > 0 {
+			lastTrip[i] = now
+		}
 		hi := comfortCap(cl.class, cl.emerg)
 		if cl.target <= 0 || hi < learnComfortFloor {
 			continue
@@ -190,10 +202,19 @@ func runLearnTick(cfg *config.Config, obs *adaptive.Observer, logger controller.
 			continue // class absent or no data yet
 		}
 		p := learn.DefaultParams(learnComfortFloor, hi, float64(cfg.MinFan))
-		d := learn.TargetSeek(st.TempP50, st.TempStdDev, st.FanDemandP90, *cl.comfort, cl.target, p)
+		p.SafetyFloor = max(learnComfortFloor, min(hi, cl.target-2*envelope.MinCurveSpan(cl.class)))
+		d := learn.Seek(learn.Observation{
+			SteadyTempC:        st.TempP50,
+			TempStdDev:         st.TempStdDev,
+			TempP90:            st.TempP90,
+			FanDemandP90:       st.FanDemandP90,
+			EmergencyC:         cl.emerg,
+			TripsSinceLastTick: trips[i],
+			RecentTrip:         !lastTrip[i].IsZero() && now.Sub(lastTrip[i]) < learnReclaimCooldown,
+		}, *cl.comfort, cl.target, p)
 		if d.Acted {
-			logger.Printf("learn[%s]: steady=%.1f target=%d stddev=%.2f fanP90=%.0f → %s, comfort %d→%d",
-				cl.name, st.TempP50, cl.target, st.TempStdDev, st.FanDemandP90, d.Reason, *cl.comfort, d.NewRampStart)
+			logger.Printf("learn[%s]: steady=%.1f p90=%.1f target=%d emergency=%d trips=%d stddev=%.2f fanP90=%.0f → %s, comfort %d→%d",
+				cl.name, st.TempP50, st.TempP90, cl.target, cl.emerg, trips[i], st.TempStdDev, st.FanDemandP90, d.Reason, *cl.comfort, d.NewRampStart)
 			*cl.comfort = d.NewRampStart
 			changed = true
 		}

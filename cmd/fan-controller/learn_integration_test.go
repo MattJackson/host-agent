@@ -192,7 +192,7 @@ func TestRunLearnTick_RespectsSpanCap(t *testing.T) {
 					FanDemandPct: c.demand,
 				})
 			}
-			runLearnTick(cfg, obs, &capLog{})
+			runLearnTick(cfg, obs, [4]int{}, &[4]time.Time{}, now, &capLog{})
 			if cfg.CPUComfort != c.want {
 				t.Errorf("cpu comfort = %d, want %d", cfg.CPUComfort, c.want)
 			}
@@ -209,5 +209,43 @@ func TestFitScan_HonoursSpanCap(t *testing.T) {
 	fitScan(&capLog{}, cfg, "cpu", envelope.CPU, pts, cfg.CPUTarget, cfg.CPUEmergency, &cfg.CPUComfort)
 	if cfg.CPUComfort != 70 {
 		t.Errorf("scan cpu comfort = %d, want 70 (span cap)", cfg.CPUComfort)
+	}
+}
+
+// TestRunLearnTick_TripLowersAndBlocksReclaim: the docker-1 regression end to
+// end. An emergency trip lowers CPU comfort even on a noisy window, and for the
+// cooldown after it a quiet settled window cannot raise it back.
+func TestRunLearnTick_TripLowersAndBlocksReclaim(t *testing.T) {
+	cfg := spanCfg()
+	cfg.CPUComfort = 70
+	cfg.MinFan = 10
+	now := time.Date(2026, 11, 30, 6, 0, 0, 0, time.UTC)
+	noisy := adaptive.NewObserver(40, 10)
+	for i := 0; i < 40; i++ {
+		temp := 60.0
+		if i%4 == 0 {
+			temp = 79
+		}
+		noisy.Add(envelope.CPU, adaptive.Sample{Timestamp: now.Add(time.Duration(i) * 15 * time.Second), TempCelsius: temp, FanDemandPct: 10})
+	}
+	var lastTrip [4]time.Time
+	if !runLearnTick(cfg, noisy, [4]int{1, 0, 0, 0}, &lastTrip, now, &capLog{}) || cfg.CPUComfort != 68 {
+		t.Fatalf("trip must lower cpu comfort 70→68, got %d", cfg.CPUComfort)
+	}
+	if lastTrip[0] != now {
+		t.Fatalf("trip time not recorded: %v", lastTrip[0])
+	}
+	quiet := adaptive.NewObserver(40, 10)
+	later := now.Add(time.Hour)
+	for i := 0; i < 40; i++ {
+		quiet.Add(envelope.CPU, adaptive.Sample{Timestamp: later.Add(time.Duration(i) * 15 * time.Second), TempCelsius: 65, FanDemandPct: 30})
+	}
+	runLearnTick(cfg, quiet, [4]int{}, &lastTrip, later, &capLog{})
+	if cfg.CPUComfort != 68 {
+		t.Fatalf("reclaim inside cooldown must hold at 68, got %d", cfg.CPUComfort)
+	}
+	runLearnTick(cfg, quiet, [4]int{}, &lastTrip, now.Add(learnReclaimCooldown+time.Minute), &capLog{})
+	if cfg.CPUComfort != 69 {
+		t.Fatalf("after cooldown a quiet window may reclaim 68→69, got %d", cfg.CPUComfort)
 	}
 }

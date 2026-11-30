@@ -46,6 +46,14 @@ type Logger interface {
 // NOT smoothed) remains the fast safety path.
 const CurveSmoothTauSec = 60.0
 
+// CurveAttackTauSec is the time constant used while a class is HEATING (raw above
+// the smoothed value). v0.9.0: rises track within about one 15s cycle so the curve
+// responds to a load burst before the raw max reaches emergency; falls keep the
+// 60s CurveSmoothTauSec and the setpoint down-slew, which is what removes jitter
+// pulses. A symmetric 60s filter let docker-1 sit at MIN_FAN with raw CPU 75
+// (smoothed 68.8) and trip 80°C seconds later — the fan sawtooth.
+const CurveAttackTauSec = 15.0
+
 // SlewDownPctPerSec limits how fast the chassis setpoint may FALL: 0.2%/s is 3%
 // per 15s cycle, ~7.5 min from 100% to a 10% floor. Increases are never
 // limited. Together with the smoothing this turns residual noise into a setpoint
@@ -115,6 +123,11 @@ type Controller struct {
 	SmoothPGTemp  float64
 	SmoothHDDTemp float64
 	SmoothSSDTemp float64
+
+	// Trips counts emergency ENTRIES per learned class (cpu, passive_gpu, hdd,
+	// ssd) since the learner last drained it (TakeTrips). The learner treats a
+	// trip as proof the curve ramps too late — v0.9.0 safety feedback.
+	Trips [4]int
 
 	// lastReadAt is when the previous successful read happened; the gap to the
 	// current one is the dt for the smoothing and the down-slew limit (cycles
@@ -303,6 +316,7 @@ func (c *Controller) Cycle(ctx context.Context) metrics.Snapshot {
 				reading.Details, reading.CPUMax, reading.PassiveGPUMax,
 				reading.ActiveGPUMax, reading.HDDMax, reading.SSDMax)
 		}
+		c.recordEmergency(reading)
 		c.InEmergency = true
 		snap := c.snapshotEmergency(reading, "emergency")
 		_ = metrics.WriteAtomic(c.MetricsPath, snap)
@@ -471,6 +485,8 @@ func smoothTemp(s *float64, raw int, dtSec float64) {
 		*s = 0
 	case *s <= 0:
 		*s = float64(raw)
+	case float64(raw) > *s:
+		*s = control.EwmaDt(*s, float64(raw), dtSec, CurveAttackTauSec)
 	default:
 		*s = control.EwmaDt(*s, float64(raw), dtSec, CurveSmoothTauSec)
 	}
@@ -537,4 +553,46 @@ func clampInt(v, lo, hi int) int {
 		return hi
 	}
 	return v
+}
+
+// recordEmergency feeds an emergency cycle back to the learner (v0.9.0).
+//
+// On ENTRY to emergency it counts a trip for every learned class at/over its
+// threshold. On every emergency cycle it records the raw temps as the classes'
+// last reading, and MaxFan as the tripping classes' demand, so the observer
+// window sees the peak. Before v0.9.0 the emergency path returned before these
+// fields were updated, so the learner's window held the pre-trip sample and never
+// saw the class reach emergency at all.
+func (c *Controller) recordEmergency(r sensors.Reading) {
+	cfg := c.Cfg
+	classes := []struct {
+		temp, emerg  int
+		last, demand *int
+		idx          int
+	}{
+		{r.CPUMax, cfg.CPUEmergency, &c.LastCPUTemp, &c.LastCPUDemand, 0},
+		{r.PassiveGPUMax, cfg.GPUEmergency, &c.LastPGTemp, &c.LastPGDemand, 1},
+		{r.HDDMax, cfg.HDDEmergency, &c.LastHDDTemp, &c.LastHDDDemand, 2},
+		{r.SSDMax, cfg.SSDEmergency, &c.LastSSDTemp, &c.LastSSDDemand, 3},
+	}
+	for _, cl := range classes {
+		if cl.temp <= 0 {
+			continue
+		}
+		*cl.last = cl.temp
+		if cl.emerg > 0 && cl.temp >= cl.emerg {
+			*cl.demand = cfg.MaxFan
+			if !c.InEmergency {
+				c.Trips[cl.idx]++
+			}
+		}
+	}
+}
+
+// TakeTrips returns the per-class emergency-entry counts since the last call
+// and resets them. Order: cpu, passive_gpu, hdd, ssd.
+func (c *Controller) TakeTrips() [4]int {
+	t := c.Trips
+	c.Trips = [4]int{}
+	return t
 }

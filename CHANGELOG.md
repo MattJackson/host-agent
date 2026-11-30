@@ -4,6 +4,35 @@ All notable changes to this project are documented here. This project adheres
 to [Semantic Versioning](https://semver.org/spec/v2.0.0.html) and the
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) format.
 
+## [0.9.0] — 2026-11-30
+
+### Fixed — fan sawtooth from a drifted CPU curve (learner safety constraint)
+
+docker-1 ran a 100%→floor fan sawtooth every 8–12 minutes. Its learned CPU
+comfort (ramp-start) had drifted to the span cap (70°C): the target-seeking
+learner raised it during quiet spells, then a bursty CI load never produced a
+"settled" window, so it could never lower it again. The curve sat at MIN_FAN
+until the raw CPU max hit the 80°C emergency, then the down-slew eased the fans
+back to the floor and the cycle repeated. Three changes:
+
+- **Fast-attack curve input.** The per-class EWMA now uses a 15s time constant
+  while heating and keeps 60s while cooling. Bursts reach the curve within one
+  cycle; the slow release plus the setpoint down-slew still absorb jitter.
+- **Emergency feedback.** Emergency cycles now record the raw peak (and MaxFan
+  demand for the tripping class) for the learner's observer, and count trips
+  per class. Before, the emergency path returned first and the learner never
+  saw a class reach emergency.
+- **Headroom is a hard constraint.** The learner (`learn.Seek`) lowers a class's
+  ramp-start by 2°C after any trip and by 1°C when the window p90 is within 3°C
+  of emergency (never below target+2), both regardless of the settle gate. It
+  may raise the ramp-start (quieter) only when p90 is at least 6°C under
+  emergency (or at target, if higher) and the class has not tripped in 24h.
+  Safety lowering is floored at target − 2×span so a box that trips regardless
+  of fan cannot walk its curve to room temperature.
+
+Learned state keeps epoch 4: drifted comforts are corrected by the new safety
+branches instead of being discarded, so other classes keep their learning.
+
 ## [0.8.0] — 2026-10-09
 
 ### Added — BMC LAN watchdog (recover a BMC that lost its DHCP lease)
