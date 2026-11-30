@@ -2,11 +2,16 @@ name: mac-agent binaries
 
 on:
   push:
-    branches: [mac-agent]
+    branches: [main]
+    tags: ['v*.*.*']
+  pull_request:
+    branches: [main]
+    paths: ['cmd/mac-agent/**', '.github/workflows/mac-agent.yml']
   workflow_dispatch:
 
+# contents: write lets tag builds attach the binaries to the GitHub release.
 permissions:
-  contents: read
+  contents: write
 
 jobs:
   build:
@@ -29,7 +34,7 @@ jobs:
           GOARCH: ${{ matrix.arch }}
           CGO_ENABLED: '0'
         run: |
-          VERSION="$(git rev-parse --short=12 HEAD)"
+          VERSION="${GITHUB_REF_NAME}"; [[ "$GITHUB_REF" == refs/tags/v* ]] || VERSION="$(git rev-parse --short=12 HEAD)"
           mkdir -p dist
           go build -trimpath -ldflags "-s -w -X main.version=mac-$VERSION" \
             -o "dist/mac-agent-darwin-${GOARCH}" ./cmd/mac-agent
@@ -38,3 +43,13 @@ jobs:
         with:
           name: mac-agent-darwin-${{ matrix.arch }}
           path: dist/
+      # Tag builds publish to the release so the Macs install from a stable URL:
+      #   https://github.com/MattJackson/host-agent/releases/download/vX.Y.Z/mac-agent-darwin-arm64
+      - name: Attach to release
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          gh release view "$TAG" >/dev/null 2>&1 || gh release create "$TAG" --verify-tag --title "$TAG" --notes "See CHANGELOG.md" || true
+          gh release upload "$TAG" dist/* --clobber
