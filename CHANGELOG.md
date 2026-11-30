@@ -29,6 +29,13 @@ back to the floor and the cycle repeated. Three changes:
   emergency (or at target, if higher) and the class has not tripped in 24h.
   Safety lowering is floored at target − 2×span so a box that trips regardless
   of fan cannot walk its curve to room temperature.
+- **Emergency debounce.** A class must read at/over its emergency threshold
+  for 2 consecutive cycles (~30s) before fans go to 100%; at emergency+3°C it
+  still trips on the first sample. Fleet history (May–Nov) showed most of
+  docker-1's 50–250 trips/day were single 15s hottest-core spikes (raw 54↔81
+  while the smoothed CPU sat ~62), each one a full 100% blast and a 7-minute
+  slew back down. Trips are logged one cycle early as "over emergency
+  threshold — confirming next cycle".
 
 Learned state keeps epoch 4: drifted comforts are corrected by the new safety
 branches instead of being discarded, so other classes keep their learning.
