@@ -21,8 +21,8 @@ jobs:
       matrix:
         arch: [arm64, amd64]
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
         with:
           go-version: '1.23'
           cache: false  # no go.sum: stdlib-only module
@@ -39,7 +39,7 @@ jobs:
           go build -trimpath -ldflags "-s -w -X main.version=mac-$VERSION" \
             -o "dist/mac-agent-darwin-${GOARCH}" ./cmd/mac-agent
           ls -l dist
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: mac-agent-darwin-${{ matrix.arch }}
           path: dist/
